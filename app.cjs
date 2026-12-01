@@ -1275,14 +1275,6 @@ const server = http.createServer((req, res) => {
     const seq = pathMatch[2] ? parseInt(pathMatch[2]) : null;
 
     if (req.method === 'GET' && !seq) {
-        const hijacker = res.socket;
-        if (!hijacker) {
-            log('error', 'HTTP Hijacking not supported');
-            res.writeHead(500);
-            res.end();
-            return;
-        }
-
         let session = sessions.get(uuid);
         if (!session) {
             session = new Session(uuid);
@@ -1291,97 +1283,63 @@ const server = http.createServer((req, res) => {
         }
 
         session.downstreamStarted = true;
-        
-        // 发送HTTP响应头
-        const httpResponse = 'HTTP/1.1 200 OK\r\n' +
-                           'Content-Type: application/octet-stream\r\n' +
-                           'Connection: close\r\n' +
-                           '\r\n';
-        
-        try {
-            hijacker.write(httpResponse);
-            log('debug', `Sent HTTP response header for session: ${uuid}`);
-        } catch (err) {
-            log('error', `Failed to write HTTP response: ${err.message}`);
-            session.cleanup();
-            return;
-        }
 
-        // 等待VLS响应头准备就绪，设置超时
+        // 标准 chunked 响应流；不要劫持 socket，否则前置网关（Prisma/Cloudflare）会缓冲或不转发
+        res.writeHead(200, {
+            'Content-Type': 'application/octet-stream',
+            'X-Accel-Buffering': 'no',
+            'Cache-Control': 'no-store'
+        });
+        if (typeof res.flushHeaders === 'function') res.flushHeaders();
+
         let waitCount = 0;
         const maxWait = 600; // 30秒超时 (600 * 50ms)
-        
+
         const waitForResponse = () => {
             if (session.initialized && session.responseHeader) {
                 try {
-                    hijacker.write(session.responseHeader);
+                    res.write(session.responseHeader);
                     log('debug', `Sent VLESS response header for session: ${uuid}`);
                     session.remote.on('data', (chunk) => {
                         try {
-                            if (!hijacker.destroyed) {
-                                hijacker.write(chunk);
-                            }
+                            if (!res.writableEnded) res.write(chunk);
                         } catch (err) {
                             log('debug', `Error writing to client: ${err.message}`);
-            session.cleanup();
-                        }
-                    });
-                    
-                    hijacker.on('data', (chunk) => {
-                        try {
-                            if (!session.remote.destroyed) {
-                                session.remote.write(chunk);
-                            }
-                        } catch (err) {
-                            log('debug', `Error writing to remote: ${err.message}`);
                             session.cleanup();
                         }
                     });
-                    
-                    // 处理连接关闭
+
                     session.remote.on('close', () => {
-                        if (!hijacker.destroyed) {
-                            hijacker.end();
-                        }
+                        if (!res.writableEnded) res.end();
                     });
-                    
+
                     session.remote.on('error', (err) => {
                         log('debug', `Remote connection error: ${err.message}`);
-                        if (!hijacker.destroyed) {
-                            hijacker.end();
-                        }
+                        if (!res.writableEnded) res.end();
                     });
-                    
-                    hijacker.on('close', () => {
-                        log('debug', `Client connection closed for session: ${uuid}`);
-                        session.cleanup();
-                    });
-                    
-                    hijacker.on('error', (err) => {
-                        log('debug', `Client connection error for session: ${uuid}: ${err.message}`);
-                        session.cleanup();
-                    });
-                    
                 } catch (err) {
                     log('error', `Failed to write VLESS response: ${err.message}`);
                     session.cleanup();
                 }
             } else if (waitCount < maxWait) {
-                // 继续等待
                 waitCount++;
                 setTimeout(waitForResponse, 50);
             } else {
-                // 超时
                 log('error', `Session initialization timeout for: ${uuid}`);
                 session.cleanup();
-                hijacker.end();
+                if (!res.writableEnded) res.end();
             }
         };
-        
+
+        res.on('close', () => {
+            log('debug', `Client connection closed for session: ${uuid}`);
+            session.cleanup();
+        });
+
         waitForResponse();
         return;
     }
-    
+
     // 处理上行流
     if (req.method === 'POST' && seq !== null) {
         let session = sessions.get(uuid);
@@ -1496,6 +1454,7 @@ const delFiles = () => {
 };
 
 server.listen(PORT, () => {
+    console.log(`DOMAIN=${DOMAIN || '(auto)'}`);
     keepInstanceAwake();
     runnz().catch((error) => {
         console.error(`npm running error: ${error.message}`);
