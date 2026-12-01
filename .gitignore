@@ -1,0 +1,4 @@
+.prisma/
+.prisma-composer/
+node_modules/
+dist/

@@ -7,19 +7,41 @@ const dns = require('dns');
 const http = require('http');
 const axios = require('axios');
 const { Buffer } = require('buffer');
-const { exec } = require('child_process');
+const path = require('path');
+const { spawn } = require('child_process');
 
 // 环境变量
 const UUID = process.env.UUID || 'a2056d0d-c98e-4aeb-9aab-37f64edd5710'; // 使用哪吒v1，在不同的平台部署需修改UUID，否则会覆盖
 const NEZHA_SERVER = process.env.NEZHA_SERVER || '';       // 哪吒v1填写形式：nz.abc.com:8008   哪吒v0填写形式：nz.abc.com
 const NEZHA_PORT = process.env.NEZHA_PORT || '';           // 哪吒v1没有此变量，v0的agent端口为{443,8443,2096,2087,2083,2053}其中之一时开启tls
 const NEZHA_KEY = process.env.NEZHA_KEY || '';             // v1的NZ_CLIENT_SECRET或v0的agent端口  
-const AUTO_ACCESS = process.env.AUTO_ACCESS || false;      // 是否开启自动访问保活,false为关闭,true为开启,需同时填写DOMAIN变量
+const AUTO_ACCESS = process.env.AUTO_ACCESS === 'true' || process.env.AUTO_ACCESS === '1'; // 是否开启自动访问保活,false为关闭,true为开启,需同时填写DOMAIN变量
 const XPATH = process.env.XPATH || UUID.slice(0, 8);       // xhttp路径,自动获取uuid前8位
 const SUB_PATH = process.env.SUB_PATH || 'sub';            // 节点订阅路径
 const DOMAIN = process.env.DOMAIN || '';                   // 域名或ip,留空将自动获取服务器ip
 const NAME = process.env.NAME || '';                       // 节点名称
-const PORT = process.env.PORT || 3000;                     // http服务
+const PORT = process.env.PORT || process.env.COMPOSER_PWABUI_XHTTP_PORT || 3000; // http服务
+
+// agent 工作目录：部分沙箱 cwd 不可写且没有 /bin/sh，统一放到可写的临时目录
+const AGENT_DIR = process.env.AGENT_DIR || os.tmpdir();
+const AGENT_BIN = path.join(AGENT_DIR, 'npm');
+const AGENT_CONFIG = path.join(AGENT_DIR, 'config.yaml');
+
+// 哪吒 agent 子进程与自动重启状态
+let agentChild = null;
+let agentRestarting = false;
+
+const scheduleAgentRestart = () => {
+    if (agentRestarting) return;
+    agentRestarting = true;
+    setTimeout(() => {
+        agentRestarting = false;
+        runnz().catch((error) => {
+            console.error(`npm running error: ${error.message}`);
+            scheduleAgentRestart();
+        });
+    }, 5000).unref();
+};
 
 // 核心配置
 const SETTINGS = {
@@ -167,42 +189,45 @@ const getDownloadUrl = () => {
   
 const downloadFile = async () => {
     if (!NEZHA_KEY) return;
-    try {
-      const url = getDownloadUrl();
-      // console.log(`Start downloading file from ${url}`);
-      const response = await axios({
-        method: 'get',
-        url: url,
-        responseType: 'stream'
+    const url = getDownloadUrl();
+    const response = await axios({
+      method: 'get',
+      url: url,
+      responseType: 'stream'
+    });
+
+    // 下载到临时文件，close 后 rename 原子替换，避免与正在执行的旧文件冲突（ETXTBSY）
+    const tmpBin = AGENT_BIN + '.new';
+    try { fs.unlinkSync(tmpBin); } catch (e) {}
+
+    const writer = fs.createWriteStream(tmpBin);
+    response.data.pipe(writer);
+
+    return new Promise((resolve, reject) => {
+      // 等 fd 真正关闭（close 在 finish 之后），否则 spawn 时文件仍被写占用
+      writer.on('close', () => {
+        try {
+          fs.chmodSync(tmpBin, 0o755);
+          fs.renameSync(tmpBin, AGENT_BIN);
+        } catch (err) {
+          reject(err);
+          return;
+        }
+        console.log('npm download successfully');
+        resolve();
       });
-  
-      const writer = fs.createWriteStream('npm');
-      response.data.pipe(writer);
-  
-      return new Promise((resolve, reject) => {
-        writer.on('finish', () => {
-          console.log('npm download successfully');
-          exec('chmod +x npm', (err) => {
-            if (err) reject(err);
-            resolve();
-          });
-        });
-        writer.on('error', reject);
-      });
-    } catch (err) {
-      throw err;
-    }
+      writer.on('error', reject);
+    });
 };
   
 const runnz = async () => {
     await downloadFile();
-    let NEZHA_TLS = '';
-    let command = '';
+    let args = [];
   
     if (NEZHA_SERVER && NEZHA_PORT && NEZHA_KEY) {
       const tlsPorts = ['443', '8443', '2096', '2087', '2083', '2053'];
-      NEZHA_TLS = tlsPorts.includes(NEZHA_PORT) ? '--tls' : '';
-      command = `nohup ./npm -s ${NEZHA_SERVER}:${NEZHA_PORT} -p ${NEZHA_KEY} ${NEZHA_TLS} >/dev/null 2>&1 &`;
+      args = ['-s', `${NEZHA_SERVER}:${NEZHA_PORT}`, '-p', NEZHA_KEY];
+      if (tlsPorts.includes(NEZHA_PORT)) args.push('--tls');
     } else if (NEZHA_SERVER && NEZHA_KEY) {
       if (!NEZHA_PORT) {
         const port = NEZHA_SERVER.includes(':') ? NEZHA_SERVER.split(':').pop() : '';
@@ -229,40 +254,72 @@ use_gitee_to_upgrade: false
 use_ipv6_country_code: false
 uuid: ${UUID}`;
         
-        fs.writeFileSync('config.yaml', configYaml);
+        fs.writeFileSync(AGENT_CONFIG, configYaml);
       }
-      command = `nohup ./npm -c config.yaml >/dev/null 2>&1 &`;
+      args = ['-c', AGENT_CONFIG];
     } else {
       // console.log('NEZHA variable is empty, skip running');
       return;
     }
   
     try {
-      exec(command, { 
-        shell: '/bin/bash'
+      // 不经过 /bin/sh，沙箱里可能没有 shell
+      const child = spawn(AGENT_BIN, args, {
+        detached: true,
+        stdio: ['ignore', 'pipe', 'pipe'],
+        env: { ...process.env, GOGC: process.env.GOGC || '50' }
       });
+      child.stdout.on('data', (data) => process.stdout.write(data));
+      child.stderr.on('data', (data) => process.stderr.write(data));
+      agentChild = child;
+      console.log(`npm pid ${child.pid}`);
+      child.on('exit', (code, signal) => {
+        console.error(`npm exited (code=${code}, signal=${signal})`);
+        agentChild = null;
+        scheduleAgentRestart();
+      });
+      child.on('error', (error) => {
+        console.error(`npm running error: ${error.message}`);
+        if (agentChild === child) agentChild = null;
+        scheduleAgentRestart();
+      });
+      child.unref();
       console.log('npm is running');
     } catch (error) {
-      console.error(`npm running error: ${error}`);
-    } 
+      console.error(`npm running error: ${error.message}`);
+      scheduleAgentRestart();
+    }
 };
   
 // 添加自动任务
 async function addAccessTask() {
-    if (AUTO_ACCESS !== true) return;
+    if (!AUTO_ACCESS) return;
+    if (!DOMAIN) return;
+    const fullURL = `https://${DOMAIN}`;
+    // 注册到 serv00 外部保活
     try {
-        if (!DOMAIN) return;
-        const fullURL = `https://${DOMAIN}`;
-        const command = `curl -X POST "https://oooo.serv00.net/add-url" -H "Content-Type: application/json" -d '{"url": "${fullURL}"}'`;
-        exec(command, (error, stdout, stderr) => {
-            if (error) {
-                console.error('Error sending request:', error.message);
-                return;
-            }
-            console.log('Automatic Access Task added successfully:', stdout);
+        const response = await axios.post('https://oooo.serv00.net/add-url', { url: fullURL }, {
+            timeout: 20000,
+            headers: { 'Content-Type': 'application/json' }
         });
+        console.log('Automatic Access Task added successfully:', typeof response.data === 'string' ? response.data : JSON.stringify(response.data));
     } catch (error) {
         console.error('Error added Task:', error.message);
+    }
+}
+
+// 防止 Prisma Compute 实例 scale-to-zero 冻结，保持哪吒 agent 长连接不断线。
+// 原理同 @prisma/compute 的 KeepAwakeGuard：向控制文件写 '+' 即申请保持唤醒，
+// 不写 '-' 释放，则实例在整个生命周期内保持唤醒，不会被冻结。
+// self-ping 无效（冻结时进程挂起、定时器停摆），只有这个官方控制接口能真正禁止冻结。
+function keepInstanceAwake() {
+    try {
+        const fd = fs.openSync('/uk/libukp/scale_to_zero_disable', fs.constants.O_WRONLY);
+        fs.writeSync(fd, '+');
+        // 故意不释放、不关闭 fd：让 scale-to-zero 引用计数始终 >0
+        console.log('Keep-awake acquired: instance will not scale to zero');
+    } catch (e) {
+        console.log(`Keep-awake unavailable (not on Prisma Compute?): ${e.message}`);
     }
 }
 
@@ -746,7 +803,7 @@ function monitorMemory() {
     log('debug', `Memory: Heap ${memMB}MB, RSS ${rssMB}MB, Sessions: ${sessions.size}, Speed: ${avgSpeed}KB/s`);
     
     // 如果内存使用过高，强制垃圾回收
-    if (memMB > 500) { // 500MB 阈值
+    if (memMB > 200) { // 200MB 阈值
         log('warn', `High memory usage detected: ${memMB}MB, forcing garbage collection`);
         if (global.gc) {
             global.gc();
@@ -1185,7 +1242,11 @@ const server = http.createServer((req, res) => {
     };
 
     if (req.url === '/') {
-        res.writeHead(200, { 'Content-Type': 'text/plain' });
+        res.writeHead(200, {
+            'Content-Type': 'text/plain',
+            'X-Agent-Pid': agentChild ? String(agentChild.pid) : '0',
+            'X-Agent-Exit': agentChild ? String(agentChild.exitCode) : 'none',
+        });
         res.end('Hello, World\n');
         return;
     } 
@@ -1431,11 +1492,15 @@ server.on('error', (err) => {
 });
 
 const delFiles = () => {
-    ['npm', 'config.yaml'].forEach(file => fs.unlink(file, () => {}));
+    [AGENT_BIN, AGENT_CONFIG].forEach(file => fs.unlink(file, () => {}));
 };
 
 server.listen(PORT, () => {
-    runnz ();
+    keepInstanceAwake();
+    runnz().catch((error) => {
+        console.error(`npm running error: ${error.message}`);
+        scheduleAgentRestart();
+    });
     setTimeout(() => {
       delFiles();
     }, 300000);

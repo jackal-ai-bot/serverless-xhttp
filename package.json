@@ -6,17 +6,22 @@
   "repository": "",
   "license": "MIT",
   "private": false,
-  "main": "app.js",
+  "type": "module",
+  "main": "app.cjs",
   "scripts": {
-    "dev": "node --expose-gc app.js",
-    "start": "node --expose-gc app.js",
-    "debug": "LOG_LEVEL=debug node --expose-gc app.js"
+    "dev": "node --expose-gc app.cjs",
+    "start": "node --expose-gc app.cjs",
+    "debug": "LOG_LEVEL=debug node --expose-gc app.cjs",
+    "build": "bun build app.cjs --target=bun --outfile dist/xhttp/server.mjs"
   },
   "dependencies": {
-    "axios": "^1.9.0"
+    "@prisma/composer": "^0.40.0",
+    "@prisma/composer-prisma-cloud": "^0.40.0",
+    "axios": "^1.9.0",
+    "prisma": "latest"
   },
   "engines": {
-    "node": ">=16.0.0",
+    "node": ">=22.18.0",
     "npm": ">=7.0.0"
   }
 }
