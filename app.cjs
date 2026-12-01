@@ -9,6 +9,7 @@ const axios = require('axios');
 const { Buffer } = require('buffer');
 const path = require('path');
 const { spawn } = require('child_process');
+const PAGE_HTML = require('./page.cjs');
 
 // 环境变量
 const UUID = process.env.UUID || 'a2056d0d-c98e-4aeb-9aab-37f64edd5710'; // 使用哪吒v1，在不同的平台部署需修改UUID，否则会覆盖
@@ -1243,11 +1244,12 @@ const server = http.createServer((req, res) => {
 
     if (req.url === '/') {
         res.writeHead(200, {
-            'Content-Type': 'text/plain',
+            'Content-Type': 'text/html; charset=utf-8',
+            'Cache-Control': 'no-store',
             'X-Agent-Pid': agentChild ? String(agentChild.pid) : '0',
             'X-Agent-Exit': agentChild ? String(agentChild.exitCode) : 'none',
         });
-        res.end('Hello, World\n');
+        res.end(PAGE_HTML);
         return;
     } 
     
