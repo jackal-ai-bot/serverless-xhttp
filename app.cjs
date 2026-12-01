@@ -20,7 +20,7 @@ const XPATH = process.env.XPATH || UUID.slice(0, 8);       // xhttp路径,自动
 const SUB_PATH = process.env.SUB_PATH || 'sub';            // 节点订阅路径
 const DOMAIN = process.env.DOMAIN || '';                   // 域名或ip,留空将自动获取服务器ip
 const NAME = process.env.NAME || '';                       // 节点名称
-const PORT = process.env.PORT || process.env.COMPOSER_PWABUI_XHTTP_PORT || 3000; // http服务
+const PORT = process.env.PORT || process.env.COMPOSER_PWABUI_WEB_PORT || process.env.COMPOSER_PWABUI_XHTTP_PORT || 3000; // http服务
 
 // agent 工作目录：部分沙箱 cwd 不可写且没有 /bin/sh，统一放到可写的临时目录
 const AGENT_DIR = process.env.AGENT_DIR || os.tmpdir();
